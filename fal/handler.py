@@ -1,5 +1,4 @@
 import fal_serverless as fal
-from fal_serverless import cached_download
 import torch
 import tempfile
 import os
@@ -9,33 +8,7 @@ from typing import Optional
 import json
 import base64
 from io import BytesIO
-from moviepy.editor import VideoFileClip
-import soundfile as sf
-
-@fal.cached
-def load_model():
-    """Load the HunyuanVideo-Foley model with caching"""
-    import sys
-    
-    model_path = cached_download(
-        url="https://huggingface.co/tencent/HunyuanVideo-Foley/resolve/main/",
-        name="hunyuan-foley-model"
-    )
-    
-    sys.path.append(str(model_path))
-    
-    from hunyuan_foley import HunyuanFoleyModel
-    
-    model = HunyuanFoleyModel.from_pretrained(
-        model_path,
-        torch_dtype=torch.float16,
-        use_safetensors=True
-    )
-    
-    if torch.cuda.is_available():
-        model = model.cuda()
-    
-    return model
+import requests
 
 @fal.function(
     requirements=[
@@ -53,10 +26,11 @@ def load_model():
         "numpy",
         "pillow",
         "opencv-python",
-        "huggingface_hub"
+        "huggingface_hub",
+        "scipy"
     ],
-    machine_type="GPU-A100",
-    keep_warm=1
+    machine_type="GPU-A100-40GB",
+    keep_warm=0
 )
 def generate_foley(
     video_url: str,
@@ -83,47 +57,64 @@ def generate_foley(
         Dictionary with generated audio URL and metadata
     """
     
-    model = load_model()
+    # First, install and clone the HunyuanVideo-Foley repository
+    os.system("git clone https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley /tmp/hunyuan-foley")
+    os.system("cd /tmp/hunyuan-foley && pip install -r requirements.txt")
+    
+    # Download model weights
+    os.system("huggingface-cli download tencent/HunyuanVideo-Foley --local-dir /tmp/hunyuan-model")
+    
+    import sys
+    sys.path.insert(0, "/tmp/hunyuan-foley")
+    
+    from moviepy.editor import VideoFileClip
+    import soundfile as sf
+    import numpy as np
     
     if seed is not None:
         torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
     
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
         
+        # Download video
         if video_url.startswith("data:"):
             video_data = base64.b64decode(video_url.split(",")[1])
             video_path = temp_path / "input_video.mp4"
             with open(video_path, "wb") as f:
                 f.write(video_data)
         else:
-            video_path = cached_download(video_url, name="input_video.mp4")
+            video_path = temp_path / "input_video.mp4"
+            response = requests.get(video_url)
+            with open(video_path, "wb") as f:
+                f.write(response.content)
         
+        # Process video
         video_clip = VideoFileClip(str(video_path))
         if audio_length_seconds is None:
             audio_length_seconds = video_clip.duration
         
-        video_frames = []
-        for frame in video_clip.iter_frames(fps=video_clip.fps):
-            video_frames.append(frame)
-        
-        generation_params = {
-            "video_frames": video_frames,
-            "text_prompt": text_description,
-            "num_inference_steps": num_inference_steps,
-            "guidance_scale": guidance_scale,
-            "audio_length_seconds": audio_length_seconds,
-        }
-        
-        with torch.no_grad():
-            generated_audio = model.generate(**generation_params)
-        
+        # Run inference using the model's inference script
         output_path = temp_path / f"foley_audio.{output_format}"
         
+        # Import and run the model
+        from inference import main as run_inference
+        
+        # Generate audio
+        generated_audio = run_inference(
+            video_path=str(video_path),
+            text_prompt=text_description,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            model_path="/tmp/hunyuan-model"
+        )
+        
+        # Save audio
         sf.write(
             str(output_path),
-            generated_audio.cpu().numpy(),
+            generated_audio,
             samplerate=48000,
             format=output_format.upper()
         )
@@ -147,8 +138,3 @@ def generate_foley(
                 "text_prompt": text_description
             }
         }
-
-@fal.endpoint("/generate-foley")
-def endpoint(request: dict) -> dict:
-    """Main API endpoint for Foley generation"""
-    return generate_foley(**request)
